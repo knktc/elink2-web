@@ -1,14 +1,85 @@
 import { encodeMenuTitle, renderMenuTitle } from "./menu-title.js";
 // Ported from elink2/mac-tool/webusb-demo.html. USB framing and ROM/menu encoding
 // follow the existing prototype. The UI only consumes snapshots and write plans.
+// Original elink and elink2 carts share this protocol; the cart announces a card
+// type when the USB session opens, and the type selects the boot image, the ROM
+// end and the save-slot base.
 export const menuLength = 0x20000;
 export const menuAddress = 0x20000;
-export const windowSize = 0x08000000;
+export const romStart = 0x40000;
+const slotCount = 32;
+const rowSize = 0x198;
+const directoryOffset = 0x0e;
 const blockSize = 4096;
 const pause = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 const target = { vendorId: 0x3998, productId: 0x5893 };
+const maxRomLength = 32 * 1024 * 1024;
 const bootHash =
   "c45e9efceac765ae33a62c7b5532d09243326ed7eca1ea4fc4f55f1f434c33d8";
+
+// Card types recovered from the original elink utility (card type table at
+// 0x5af9fc). Model 4 is the elink2 / Mits1024 layout and keeps the original
+// elink2-web ROM end and SHOW image; models 1-3 use the elink utility's
+// computed ROM end (window minus the 256 KiB boot/menu area).
+export const profiles = {
+  1: {
+    model: 1,
+    name: "Fire512M F3.38",
+    label: "Fire 512M",
+    window: 0x04000000,
+    show: "/show1.bin",
+    showHash:
+      "28096dab024962d00711da750ab68824af6ca01d40023553de5e6b9ead63553f",
+  },
+  2: {
+    model: 2,
+    name: "Lite--1G-V3.39C",
+    label: "Lite 1G",
+    window: 0x08000000,
+    show: "/show2.bin",
+    showHash:
+      "7546717249dac23243a38a39fe3cb0adf84280239dc36db01f0baae28605e444",
+  },
+  3: {
+    model: 3,
+    name: "Mits512M V3.39C",
+    label: "Mits 512M",
+    window: 0x04000000,
+    show: "/show3-mits512m.bin",
+    showHash:
+      "5469c4bf5a1381630b37c17ff83abacdbea0f96b44f562ed4f9dd6658ef0b2b9",
+  },
+  4: {
+    model: 4,
+    name: "Mits1024 V3.39C",
+    label: "Mits 1G",
+    window: 0x08000000,
+    romEnd: 0x07e00000,
+    show: "/show3.bin",
+    showHash:
+      "9911c054083b600eff12b07ac6a8bf97931cbf032b5aa7bf59203263cab6e7c3",
+  },
+};
+
+export function profileFor(model) {
+  const profile = profiles[model];
+  if (!profile) throw new Error("model");
+  return profile;
+}
+export function windowSize(profile) {
+  return profile.window;
+}
+export function romEnd(profile) {
+  return profile.romEnd ?? profile.window - 0x40000;
+}
+export function saveBase(profile) {
+  return profile.window - 0x10000;
+}
+// Each game also reserves a 64 KiB save slot counted down from the save base,
+// so the appendable tail shrinks as games are added.
+function allocationLimit(profile, count) {
+  return Math.min(romEnd(profile), saveBase(profile) - count * 0x10000);
+}
 
 export async function sha256(bytes) {
   const digest = await crypto.subtle.digest("SHA-256", bytes);
@@ -40,16 +111,15 @@ async function sendBulk(device, bytes) {
 export function parseDirectory(menu) {
   const view = new DataView(menu.buffer, menu.byteOffset, menu.byteLength);
   if (menu.byteLength !== menuLength) throw new Error("directorySize");
-  if (view.getUint32(0) === 0xffffffff) return [];
   const decoder = new TextDecoder("gb18030");
   const entries = [];
-  for (let slot = 0; slot < 32; slot++) {
-    const offset = 0x0e + slot * 0x198;
+  for (let slot = 0; slot < slotCount; slot++) {
+    const offset = directoryOffset + slot * rowSize;
+    // The factory treats a row as a game only when its leading status word is
+    // set; rows left behind by deleted games keep their old address/length
+    // fields and can overlap, so they must not be parsed as games.
     const status = view.getUint16(offset, true);
-    if (status === 0) continue;
-    if (status !== 1) {
-      throw new Error("directoryStatus");
-    }
+    if (status === 0 || status === 0xffff) continue;
     const field = menu.subarray(offset + 0x1c, offset + 0x1c + 30);
     const end = field.indexOf(0);
     entries.push({
@@ -63,56 +133,30 @@ export function parseDirectory(menu) {
   return entries;
 }
 
-async function claimCartridge(device) {
-  const activeConfig = device.configuration?.configurationValue;
-  if (activeConfig !== undefined && activeConfig !== 1) {
-    throw new Error("configuration");
-  }
-  const config =
-    device.configuration ??
-    device.configurations.find(
-      (candidate) => candidate.configurationValue === 1,
-    );
-  const iface = config?.interfaces.find(
-    (candidate) => candidate.interfaceNumber === 0,
-  );
-  const alternate =
-    activeConfig === 1
-      ? iface?.alternate
-      : iface?.alternates.find((candidate) => candidate.alternateSetting === 0);
-  const endpoints = [
-    { endpointNumber: 1, direction: "in", type: "interrupt", packetSize: 8 },
-    { endpointNumber: 2, direction: "out", type: "bulk", packetSize: 64 },
-    { endpointNumber: 2, direction: "in", type: "bulk", packetSize: 64 },
-  ];
-  if (
-    alternate?.alternateSetting !== 0 ||
-    alternate.interfaceClass !== 0xff ||
-    !endpoints.every((expected) =>
-      alternate.endpoints.some((endpoint) =>
-        Object.entries(expected).every(
-          ([key, value]) => endpoint[key] === value,
-        ),
-      ),
+// The menu row area also carries a pre-rendered bitmap title in elink2-family
+// menus. Some original elink menus are text-only, so only overwrite the bitmap
+// when the cart family is known to use it or an existing row already carries a
+// plausible bitmap header.
+function titleMode(menu, profile) {
+  if (profile.model === 4) return "glyphs";
+  for (let slot = 0; slot < slotCount; slot++) {
+    const offset = directoryOffset + slot * rowSize + 0x3a;
+    const width = menu[offset];
+    const height = menu[offset + 1];
+    const stride = menu[offset + 2];
+    if (
+      height >= 8 &&
+      height <= 16 &&
+      width >= 1 &&
+      width <= 224 &&
+      stride === Math.ceil(width / 8)
     )
-  ) {
-    throw new Error("descriptor");
+      return "glyphs";
   }
-  if (activeConfig === undefined) {
-    await device.selectConfiguration(1);
-    if (device.configuration?.configurationValue !== 1) {
-      throw new Error("configuration");
-    }
-  }
-  await device.claimInterface(0);
+  return "text";
 }
 
-export const romStart = 0x40000;
-// Profile 4 reserves 32 × 64 KiB save slots below 0x08000000.
-export const romEnd = 0x07e00000;
-const maxRomLength = 32 * 1024 * 1024;
-
-export function getRomSpace(menu) {
+export function getRomSpace(menu, profile) {
   const entries = parseDirectory(menu);
   if (menu.subarray(0, 4).every((byte) => byte === 0xff)) {
     throw new Error("uninitialized");
@@ -125,19 +169,44 @@ export function getRomSpace(menu) {
       entry.length === 0 ||
       entry.address % menuLength ||
       entry.length % menuLength ||
-      entry.saveAddress !== 0x07ff0000 - slot * 0x10000 ||
-      entry.address + entry.length > romEnd
+      entry.saveAddress !== saveBase(profile) - slot * 0x10000 ||
+      entry.address + entry.length > romEnd(profile)
     ) {
       throw new Error("layout");
     }
     end = entry.address + entry.length;
   }
   const address = Math.ceil(end / menuLength) * menuLength;
-  return { slot: entries.length, address, available: romEnd - address };
+  const limit = allocationLimit(profile, entries.length);
+  return {
+    slot: entries.length,
+    address,
+    available: Math.max(0, limit - address),
+  };
 }
 
-export function createTruncatePlan(menu, slot) {
-  const before = getRomSpace(menu);
+// Direct connections cannot read the type byte without racing the write-status
+// pipe, so the size class is inferred from the save slots already in the menu.
+// Both models of the same class share the same ROM end and save base.
+function inferredProfile(entries) {
+  if (!entries.length) return null;
+  const probe = profiles[1];
+  const large = entries.some(
+    (entry) =>
+      entry.saveAddress > saveBase(probe) ||
+      entry.address + entry.length > romEnd(probe),
+  );
+  const base = profiles[large ? 2 : 1];
+  return {
+    ...base,
+    name: large ? "elink 1G (detected)" : "elink 512M (detected)",
+    label: large ? "1G" : "512M",
+    inferred: true,
+  };
+}
+
+export function createTruncatePlan(menu, slot, profile) {
+  const before = getRomSpace(menu, profile);
   const entries = parseDirectory(menu);
   if (
     !Number.isInteger(slot) ||
@@ -146,13 +215,16 @@ export function createTruncatePlan(menu, slot) {
     throw new Error("missingGame");
   }
   const candidate = menu.slice();
-  const view = new DataView(candidate.buffer);
-  for (let index = slot; index < 32; index++) {
-    view.setUint16(0x0e + index * 0x198, 0, true);
-  }
-  const after = getRomSpace(candidate);
+  // Clearing the whole row keeps it empty for either status convention.
+  candidate.fill(
+    0,
+    directoryOffset + slot * rowSize,
+    directoryOffset + slotCount * rowSize,
+  );
+  const after = getRomSpace(candidate, profile);
   return {
     kind: "truncate",
+    profile,
     menu,
     candidate,
     slot,
@@ -162,14 +234,15 @@ export function createTruncatePlan(menu, slot) {
   };
 }
 
-export function allocateRom(menu, size, replaceSlot) {
-  const { slot, address, available } = getRomSpace(menu);
+export function allocateRom(menu, size, replaceSlot, profile) {
+  const { slot, address, available } = getRomSpace(menu, profile);
   if (!Number.isSafeInteger(size) || size < 192 || size > maxRomLength)
     throw new Error("romSize");
   const length = Math.ceil(size / menuLength) * menuLength;
   if (replaceSlot !== undefined) {
     const replaced = parseDirectory(menu)[replaceSlot];
-    if (!replaced || replaced.address % menuLength !== 0) {
+    if (!replaced) throw new Error("missingGame");
+    if (replaced.address % menuLength !== 0) {
       throw new Error("alignment");
     }
     if (length > replaced.length) {
@@ -177,7 +250,7 @@ export function allocateRom(menu, size, replaceSlot) {
     }
     return { slot: replaceSlot, address: replaced.address, length, replaced };
   }
-  if (slot === 32) throw new Error("slotsFull");
+  if (slot === slotCount) throw new Error("slotsFull");
   if (length > available) {
     throw new Error("space");
   }
@@ -286,30 +359,58 @@ const gbaLogo = Uint8Array.from(
   (hex) => parseInt(hex, 16),
 );
 
-function writeMenuTitle(candidate, slotOffset, title) {
+function writeTitle(row, title, mode) {
   const encoded = encodeMenuTitle(title);
-  const glyph = renderMenuTitle(title);
-  const field = slotOffset + 0x1c;
-  candidate.fill(0x20, field, field + 29);
-  candidate.set(encoded, field);
-  candidate[field + 29] = 0;
-  candidate.fill(0xff, slotOffset + 0x3a, slotOffset + 0x198);
-  candidate.set(glyph, slotOffset + 0x3a);
+  row.fill(0x20, 0x1c, 0x1c + 29);
+  row.set(encoded, 0x1c);
+  row[0x1c + 29] = 0;
+  if (mode === "glyphs") {
+    const glyph = renderMenuTitle(title);
+    row.fill(0xff, 0x3a, rowSize);
+    row.set(glyph, 0x3a);
+  }
+}
+
+function buildRow(menu, profile, slot, address, length, title, replace) {
+  const offset = directoryOffset + slot * rowSize;
+  // Reuse the cart's own row shape for fields whose meaning the factory never
+  // rewrites; a cart with no rows at all gets the elink2-family defaults.
+  const first = replace ? null : parseDirectory(menu)[0];
+  const template = replace
+    ? menu.subarray(offset, offset + rowSize)
+    : first
+      ? menu.subarray(
+          directoryOffset + first.slot * rowSize,
+          directoryOffset + (first.slot + 1) * rowSize,
+        )
+      : null;
+  const row = new Uint8Array(rowSize);
+  if (template) row.set(template);
+  else row.fill(0xff);
+  const view = new DataView(row.buffer);
+  if (view.getUint16(0, true) === 0xffff) view.setUint16(0, 1, true);
+  if (!template) {
+    view.setUint16(2, 0x000a, true);
+    view.setUint16(8, 0x1000, true);
+  }
+  if (!replace) view.setUint16(4, 29 * (slot % 5) + 0x16, true);
+  view.setUint16(6, address >>> 14, true);
+  view.setUint32(0x10, address, true);
+  view.setUint32(0x14, length, true);
+  view.setUint32(0x18, saveBase(profile) - slot * 0x10000, true);
+  writeTitle(row, title, titleMode(menu, profile));
+  const candidate = menu.slice();
+  candidate.set(row, offset);
+  return candidate;
 }
 
 export async function prepareGamePlan(plan) {
-  const menu = plan.menu;
-  getRomSpace(menu);
+  const { menu, profile } = plan;
+  getRomSpace(menu, profile);
   if (plan.kind === "truncate") {
-    return { candidate: createTruncatePlan(menu, plan.slot).candidate };
+    return { candidate: createTruncatePlan(menu, plan.slot, profile).candidate };
   }
-
-  const replaceSlot = plan.allocation.replaced?.slot;
-  const { slot, address, length } = allocateRom(
-    menu,
-    plan.file.size,
-    replaceSlot,
-  );
+  const { slot, address, length, replaced } = plan.allocation;
   const payload = new Uint8Array(length).fill(0xff);
   payload.set(new Uint8Array(await plan.file.arrayBuffer()));
   payload.set(gbaLogo, 4);
@@ -318,20 +419,15 @@ export async function prepareGamePlan(plan) {
     .subarray(0xa0, 0xbd)
     .reduce((sum, byte) => sum + byte, 0x19);
   payload.fill(0, 0xbe, 0xc0);
-  const candidate = menu.slice();
-  const slotOffset = 0x0e + slot * 0x198;
-  const row = new DataView(candidate.buffer, slotOffset, 0x198);
-  if (replaceSlot === undefined) {
-    row.setUint16(0, 1, true);
-    row.setUint16(2, 0x000a, true);
-    row.setUint16(4, 29 * (slot % 5) + 0x16, true);
-    row.setUint16(6, address >>> 14, true);
-    row.setUint16(8, 0x1000, true);
-    row.setUint32(0x10, address, true);
-    row.setUint32(0x18, 0x07ff0000 - slot * 0x10000, true);
-  }
-  row.setUint32(0x14, length, true);
-  writeMenuTitle(candidate, slotOffset, plan.title);
+  const candidate = buildRow(
+    menu,
+    profile,
+    slot,
+    address,
+    length,
+    plan.title,
+    Boolean(replaced),
+  );
   return { candidate, payload };
 }
 
@@ -363,48 +459,115 @@ async function session(device, task) {
   }
 }
 
+async function claimCartridge(device) {
+  const activeConfig = device.configuration?.configurationValue;
+  if (activeConfig !== undefined && activeConfig !== 1) {
+    throw new Error("configuration");
+  }
+  const config =
+    device.configuration ??
+    device.configurations.find(
+      (candidate) => candidate.configurationValue === 1,
+    );
+  const iface = config?.interfaces.find(
+    (candidate) => candidate.interfaceNumber === 0,
+  );
+  const alternate =
+    activeConfig === 1
+      ? iface?.alternate
+      : iface?.alternates.find((candidate) => candidate.alternateSetting === 0);
+  const endpoints = [
+    { endpointNumber: 1, direction: "in", type: "interrupt", packetSize: 8 },
+    { endpointNumber: 2, direction: "out", type: "bulk", packetSize: 64 },
+    { endpointNumber: 2, direction: "in", type: "bulk", packetSize: 64 },
+  ];
+  if (
+    alternate?.alternateSetting !== 0 ||
+    alternate.interfaceClass !== 0xff ||
+    !endpoints.every((expected) =>
+      alternate.endpoints.some((endpoint) =>
+        Object.entries(expected).every(
+          ([key, value]) => endpoint[key] === value,
+        ),
+      ),
+    )
+  ) {
+    throw new Error("descriptor");
+  }
+  if (activeConfig === undefined) {
+    await device.selectConfiguration(1);
+    if (device.configuration?.configurationValue !== 1) {
+      throw new Error("configuration");
+    }
+  }
+  await device.claimInterface(0);
+}
+
+// The cart announces its type (1..4 in practice, up to 10) on the status pipe
+// once the USB session opens; the factory waits for it before writing SHOW.
+async function readModel(device, milliseconds) {
+  const deadline = performance.now() + milliseconds;
+  while (true) {
+    const remaining = deadline - performance.now();
+    if (remaining <= 0) throw new Error("timeout");
+    const packet = await withTimeout(device.transferIn(1, 8), remaining);
+    if (packet.status !== "ok" || !packet.data?.byteLength)
+      throw new Error("status");
+    const value = packet.data.getUint8(0);
+    if (value >= 1 && value <= 10) return value;
+    if (value !== 0x55) throw new Error("status");
+  }
+}
+
+// The known elink2 boot header or any GBA boot header (ARM branch plus 0x96 at
+// 0xb2) is accepted, so original elink carts stay writable.
+function isGbaHeader(boot) {
+  const word = boot[0] | (boot[1] << 8) | (boot[2] << 16) | (boot[3] << 24);
+  return boot[0xb2] === 0x96 && ((word >>> 24) & 0xf) === 0xa;
+}
+
 export async function readCartridge(device, cold, progress) {
   return session(device, async (startStatus) => {
-    let status;
+    let profile = null;
     if (cold) {
       progress("initializing");
-      const response = await fetch("/show3.bin");
-      if (!response.ok) throw new Error("initializer");
-      const show3 = new Uint8Array(await response.arrayBuffer());
-      if (
-        show3.length !== menuLength ||
-        (await sha256(show3)) !==
-          "9911c054083b600eff12b07ac6a8bf97931cbf032b5aa7bf59203263cab6e7c3"
-      )
-        throw new Error("initializer");
-      const handshake = (async () => {
-        while (true) {
-          const packet = await device.transferIn(1, 8);
-          if (packet.status !== "ok" || !packet.data?.byteLength)
-            throw new Error("status");
-          if (packet.data.getUint8(0) === 4) return;
-        }
-      })();
+      const handshake = readModel(device, 10000);
       void handshake.catch(() => {});
       await pause(100);
       await sendBulk(device, new Uint8Array(0));
-      await withTimeout(handshake, 10000);
-      status = startStatus();
-      for (let offset = 0; offset < show3.length; offset += blockSize) {
-        status.check();
-        await sendBulk(device, show3.subarray(offset, offset + blockSize));
+      let model;
+      try {
+        model = await handshake;
+      } catch (error) {
+        throw new Error(error.message === "timeout" ? "model" : error.message);
+      }
+      profile = profileFor(model);
+      const response = await fetch(profile.show);
+      if (!response.ok) throw new Error("initializer");
+      const show = new Uint8Array(await response.arrayBuffer());
+      if (
+        show.length !== menuLength ||
+        (await sha256(show)) !== profile.showHash
+      )
+        throw new Error("initializer");
+      for (let offset = 0; offset < show.length; offset += blockSize) {
+        await sendBulk(device, show.subarray(offset, offset + blockSize));
       }
       await sendBulk(device, new Uint8Array(0));
       await pause(1000);
-    } else {
-      status = startStatus();
     }
+    const status = startStatus();
     progress("reading");
     const menu = await readRange(device, status, menuAddress, menuLength);
     const boot = await readRange(device, status, 0, 192);
     status.check();
-    parseDirectory(menu);
-    return { menu, recognized: (await sha256(boot)) === bootHash };
+    const entries = parseDirectory(menu);
+    const known = (await sha256(boot)) === bootHash;
+    const recognized = known || isGbaHeader(boot);
+    if (!profile)
+      profile = known ? profiles[4] : inferredProfile(entries);
+    if (!profile) throw new Error("model");
+    return { menu, profile, recognized };
   });
 }
 
@@ -434,7 +597,8 @@ export async function applyPlan(
       progress("checking");
       await verify(device, status, menuAddress, plan.menu);
       const boot = await readRange(device, status, 0, 192);
-      if ((await sha256(boot)) !== bootHash) throw new Error("identity");
+      if ((await sha256(boot)) !== bootHash && !isGbaHeader(boot))
+        throw new Error("identity");
       if (payload) {
         const { address, length } = plan.allocation;
         // Invalidate the session even if the command fails before its first payload.

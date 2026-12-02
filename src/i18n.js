@@ -34,6 +34,8 @@ const messages = {
     unsupported:
       "Open this page in desktop Chrome using HTTPS or localhost to connect your cart.",
     overview: "Your cart at a glance",
+    cartType: "Cart model",
+    modelInferred: "Cart model inferred from the existing menu.",
     addressWindow: "Cart capacity",
     used: "Games",
     available: "Appendable space",
@@ -124,9 +126,10 @@ const messages = {
         "The USB session could not be closed. Unplug the cart and reload this page before connecting again.",
       missingGame: "The selected game is no longer in the menu.",
       directorySize: "The menu snapshot has the wrong length.",
-      directoryStatus: "The menu contains an unknown entry status.",
       configuration: "The cart is using an unexpected USB configuration.",
-      descriptor: "The USB endpoints do not match the supported elink2.",
+      descriptor: "The USB endpoints do not match the supported elink cart.",
+      model:
+        "The cart did not announce its model. Connect with “Connect cart” so the cart can report its type.",
       uninitialized: "The cart menu has not been initialized.",
       layout:
         "The directory contains gaps in slot numbers, overlaps, invalid save slots or out-of-range entries.",
@@ -144,7 +147,7 @@ const messages = {
       transfer: "The USB transfer was incomplete.",
       initializer:
         "The initialization file is missing or its checksum does not match.",
-      identity: "The cart header does not match the supported layout.",
+      identity: "The cart header does not match a supported elink layout.",
       changed:
         "Read-back data does not match the expected snapshot. Reconnect and inspect the cart.",
       header: "This file does not contain a valid GBA header.",
@@ -185,6 +188,8 @@ const messages = {
     unsupported:
       "请在桌面版 Chrome 中打开此页面，再连接卡带。",
     overview: "卡带概览",
+    cartType: "卡带型号",
+    modelInferred: "卡带型号根据现有菜单推断。",
     addressWindow: "卡带容量",
     used: "游戏占用",
     available: "可追加空间",
@@ -267,9 +272,9 @@ const messages = {
       reconnectRequired: "USB 会话未能关闭，请拔下卡带并刷新页面，再重新连接。",
       missingGame: "游戏列表中已找不到选中的游戏。",
       directorySize: "菜单快照长度不正确。",
-      directoryStatus: "菜单包含未知的记录状态。",
       configuration: "设备的 USB 配置不符合预期。",
-      descriptor: "USB 端点与已支持的 elink2 不匹配。",
+      descriptor: "USB 端点与已支持的 elink 卡带不匹配。",
+      model: "卡带未上报型号。请使用「连接卡带」冷启动，让卡带上报型号后再试。",
       uninitialized: "卡带目录尚未初始化。",
       layout: "目录存在槽位编号不连续、重叠、无效存档槽位或超出范围的记录。",
       romSize: "请选择不超过 256 Mbit 的有效 GBA ROM。",
@@ -283,7 +288,7 @@ const messages = {
       writeStatus: "卡带返回了异常写入状态。",
       transfer: "USB 传输未完整完成。",
       initializer: "初始化文件缺失或校验值不匹配。",
-      identity: "卡带头部与已支持的布局不匹配。",
+      identity: "卡带头部与已支持的 elink 布局不匹配。",
       changed: "读回数据与预期快照不一致，请重新连接并检查卡带。",
       header: "文件缺少有效的 GBA 头部。",
       extension: "请选择扩展名为 .gba 的文件。",

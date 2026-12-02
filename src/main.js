@@ -38,6 +38,7 @@ const supported = Boolean(
 const state = {
   device: null,
   snapshot: null,
+  profile: null,
   recognized: false,
   busy: false,
   phase: "",
@@ -95,6 +96,7 @@ function saveFile(blob, name) {
 }
 function clearCart() {
   state.snapshot = null;
+  state.profile = null;
   state.recognized = false;
   state.device = null;
   state.plan = null;
@@ -102,9 +104,9 @@ function clearCart() {
   state.selected = null;
 }
 function readOnlyReason() {
-  if (!state.recognized) return new Error("identity");
+  if (!state.recognized || !state.profile) return new Error("identity");
   try {
-    getRomSpace(state.snapshot);
+    getRomSpace(state.snapshot, state.profile);
   } catch (error) {
     return error;
   }
@@ -220,17 +222,18 @@ function connection() {
 function dashboard() {
   let map;
   try {
-    map = storageMap(state.snapshot);
+    map = storageMap(state.snapshot, state.profile);
   } catch {
     /* A readable unknown directory can still be listed. */
   }
   const entries = parseDirectory(state.snapshot);
   const reason = readOnlyReason();
-  return `<section class="dashboard"><div class="section-heading"><div><p class="eyebrow">elink2-web</p><h1>${label("overview")}</h1></div>
+  const capacity = windowSize(state.profile);
+  return `<section class="dashboard"><div class="section-heading"><div><p class="eyebrow">${escape(state.profile.name)}</p><h1>${label("overview")}</h1></div>
     <button id="refresh" class="secondary" ${state.busy ? "disabled" : ""}>↻ ${label("refresh")}</button></div>
     ${
       map
-        ? `<div class="stats"><article><span>${label("addressWindow")}</span><strong>${size(windowSize)}</strong></article><article><span>${label("used")}</span><strong>${size(map.used)}</strong></article><article><span>${label("available")}</span><strong>${size(map.space.available)}</strong></article></div>
+        ? `<div class="stats"><article><span>${label("cartType")}</span><strong>${escape(state.profile.name)}</strong></article><article><span>${label("addressWindow")}</span><strong>${size(capacity)}</strong></article><article><span>${label("used")}</span><strong>${size(map.used)}</strong></article><article><span>${label("available")}</span><strong>${size(map.space.available)}</strong></article></div>${state.profile.inferred ? `<p class="muted small">${label("modelInferred")}</p>` : ""}
       <section class="storage-card"><div class="storage-map" role="group" aria-label="${label("mapLabel")}">${map.regions
         .map((region) => {
           const game = region.kind === "game";
@@ -240,8 +243,8 @@ function dashboard() {
           const detail = game
             ? `${String(region.slot + 1).padStart(2, "0")} · ${text}`
             : text;
-          const style = `width:${(region.length / windowSize) * 100}%;${game ? `--game-color:${color(region.slot)};background:${color(region.slot)}` : ""}`;
-          return `<${game ? "button" : "div"} class="segment ${region.kind} ${game && state.selected === region.slot ? "selected" : ""}" style="${style}" title="${escape(`${detail} · ${size(region.length)}`)}" ${game ? `data-slot="${region.slot}" aria-label="${escape(`${detail}, ${size(region.length)}`)}" aria-pressed="${state.selected === region.slot}"` : `role="img" aria-label="${escape(`${detail}, ${size(region.length)}`)}"`}>${region.kind === "reserved" || region.kind === "saves" ? "" : `<span>${escape(text)}</span>`}${region.length > windowSize / 12 ? `<small>${size(region.length)}</small>` : ""}</${game ? "button" : "div"}>`;
+          const style = `width:${(region.length / capacity) * 100}%;${game ? `--game-color:${color(region.slot)};background:${color(region.slot)}` : ""}`;
+          return `<${game ? "button" : "div"} class="segment ${region.kind} ${game && state.selected === region.slot ? "selected" : ""}" style="${style}" title="${escape(`${detail} · ${size(region.length)}`)}" ${game ? `data-slot="${region.slot}" aria-label="${escape(`${detail}, ${size(region.length)}`)}" aria-pressed="${state.selected === region.slot}"` : `role="img" aria-label="${escape(`${detail}, ${size(region.length)}`)}"`}>${region.kind === "reserved" || region.kind === "saves" ? "" : `<span>${escape(text)}</span>`}${region.length > capacity / 12 ? `<small>${size(region.length)}</small>` : ""}</${game ? "button" : "div"}>`;
         })
         .join("")}</div><div class="map-labels">${map.regions
         .filter(
@@ -249,11 +252,11 @@ function dashboard() {
         )
         .map(
           (region) =>
-            `<div class="edge-label ${region.kind === "saves" ? "end" : "start"}" style="left:${((region.address + region.length / 2) / windowSize) * 100}%"><span>${label(region.kind)}</span><span class="muted">${size(region.length)}</span></div>`,
+            `<div class="edge-label ${region.kind === "saves" ? "end" : "start"}" style="left:${((region.address + region.length / 2) / capacity) * 100}%"><span>${label(region.kind)}</span><span class="muted">${size(region.length)}</span></div>`,
         )
         .join(
           "",
-        )}</div><div class="ruler"><span>0</span><span>256</span><span>512</span><span>768</span><span>1024 Mbit</span></div>
+        )}</div><div class="ruler">${[0, 0.25, 0.5, 0.75, 1].map((fraction, index) => `<span>${index === 0 ? "0" : size(capacity * fraction)}</span>`).join("")}</div>
       <div class="legend"><span><i class="reserved"></i>${label("reserved")}</span><span><i class="game-key"></i>${label("games")}</span><span><i class="gap"></i>${label("gap")}</span><span><i class="free"></i>${label("free")}</span><span><i class="saves"></i>${label("saves")}</span></div>
       </section>`
         : ""
@@ -304,6 +307,7 @@ async function connect(cold, reuse = false) {
     state.device = device;
     const snapshot = await readCartridge(device, cold, progress);
     state.snapshot = snapshot.menu;
+    state.profile = snapshot.profile;
     state.recognized = snapshot.recognized;
     log("read", await sha256(snapshot.menu));
   } catch (error) {
@@ -323,7 +327,7 @@ function openOperation(slot, opener, truncate = false) {
   state.replaceSlot = slot;
   state.verifyAfterWrite = false;
   state.plan = truncate
-    ? createTruncatePlan(state.snapshot.slice(), slot)
+    ? createTruncatePlan(state.snapshot.slice(), slot, state.profile)
     : null;
   state.preview = null;
   state.error = null;
@@ -448,8 +452,10 @@ function renderDialog() {
           state.snapshot,
           file.size,
           state.replaceSlot,
+          state.profile,
         );
         state.plan = {
+          profile: state.profile,
           menu: state.snapshot.slice(),
           file,
           title: preview.title,
