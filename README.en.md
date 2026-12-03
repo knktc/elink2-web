@@ -1,5 +1,7 @@
 # elink2-web
 
+> 2026-12-03 hardening: ordinary operations cannot write the boot region. Menu and complete boot verification are mandatory. See [Safety and backups](docs/SAFETY.md). Build: `2026-12-03-hardening-2`.
+
 *[English](README.en.md) | [简体中文](README.md)*
 
 Keep your old elink / elink2 flash cart going — flash GBA games from your browser.
@@ -20,7 +22,7 @@ Later I tried the original elink cart I also had. It speaks the same USB protoco
 
 ## Supported carts
 
-When the USB session opens, the cart announces a card type byte; the tool uses it to pick the address layout and the matching SHOW boot image:
+The legacy initialization handshake uses the announced card type byte to select the address layout and SHOW initialization payload. This byte alone does not prove that the firmware is in its cold receiver state:
 
 | Model | Name | Capacity | ROM end | Save base | Boot image |
 | --- | --- | --- | --- | --- | --- |
@@ -33,7 +35,7 @@ Other differences:
 
 - Every game also reserves a 64 KiB save slot counted down from the save base, so the appendable tail shrinks as games are added.
 - A menu row counts as a game only when its leading status word is set; address/length fields left behind by deleted games can overlap and are not parsed as games.
-- A direct read (without the cold-start handshake) cannot see the type byte, so the size class is inferred from the existing save slots and marked “inferred from the existing menu”.
+- Direct reads may infer a size class from existing save slots, but inferred profiles are read-only. Writing requires a confirmed profile and a complete boot/menu baseline from the same device. A known full boot reference can identify the recovered card directly.
 - Gen-1 menus may use text-only titles: a bitmap title is only added when an existing row already carries a valid 12px bitmap header. elink2 carts always get bitmap titles.
 
 ## Using the tool
@@ -94,12 +96,14 @@ npm run preview
 
 ### Current write boundaries
 
-- USB VID/PID `3998:5893`, configuration 1/interface 0/alternate 0, and the cart boot header are checked: either the known elink2 boot header or any valid GBA boot header (`0x96` at `0xB2` with an ARM branch at the start). Other identities remain read-only.
+- USB VID/PID `3998:5893`, configuration 1/interface 0/alternate 0, and the complete GBA header (EA branch, logo, fixed byte and checksum) are checked. A generic GBA header alone is not an ELink identity. Profiles inferred from capacity or a 192-byte prefix are read-only; writes require a confirmed profile and a complete same-device baseline.
 - The map reflects the model’s **64 MiB address window for 512 Mbit carts, 128 MiB for 1 Gbit carts**, not detected physical capacity. The first 256 KiB is boot/menu, and save slots sit at the end. Internal gaps are distinct from the appendable tail. Unknown/malformed layouts disable writing.
 - Delete to end removes the selected game and all following entries from the menu (whole rows are cleared), reclaiming the continuous tail for new games. It updates only the menu; old ROM and save bytes remain until overwritten. The confirmation lists affected games and reclaimed space.
 - Append uses a consecutive free menu slot and the continuous tail, and reuses the cart’s own row fields. Replacement must fit within the selected game’s extent. The ROM header is normalized and a menu title is generated per card type. General ROM save patches and save-format conversion are not implemented.
 - Clicking Write game checks that the menu snapshot is current and that the cart identity matches, then writes the ROM and menu.
-- Immediately before writing, the current menu is read and compared with the displayed snapshot. The optional Read back and verify after writing checkbox is off by default. When enabled, the ROM is fully read back before the menu is written, then the menu and 192-byte boot identity are checked. With it off, completion follows the device write status and no post-write reads occur. The finish command ends the session; no reads follow it.
+- ROM readback defaults on. Menu and complete 128 KiB boot verification are mandatory, including delete-to-end, even when ROM readback is explicitly disabled. The menu must match the saved same-device baseline. Failed verification prevents the finish command; no reads follow a successful finish command.
+- Successful reads save a 128 KiB boot and 128 KiB menu backup in browser IndexedDB. The dashboard offers an export to a computer file; diagnostics can export the most recently saved backup and protocol log. Clearing site data removes browser backups.
+- An uncertain session stays blocked across refresh. After unplugging USB and power-cycling the console, explicitly unlock it using the error panel. Unlocking sends no USB commands, discards old write baselines and is refused during an active operation.
 - A partially failed write stops and requires inspection. There is no automatic retry or rollback. Keep the operation log.
 - Real hardware behavior was established in the predecessor macOS/WebUSB prototype on one elink2 cart; gen-1 read/write has been verified on a Mits512M V3.39C. Other models should still be backed up first. Automated tests use a simulated USB device, not a physical cart.
 

@@ -7,7 +7,7 @@ import {
   operationFrame,
   getRomSpace,
   prepareGamePlan,
-  applyPlan,
+  applyPlan as applyPreparedPlan,
   readCartridge,
   parseDirectory,
   profileFor,
@@ -34,6 +34,12 @@ function plan(menu, settings = profile) {
     title: "NEW GAME",
     allocation: allocateRom(menu, file.size, undefined, settings),
   };
+}
+
+async function applyPlan(device, operation, progress, options) {
+  await readCartridge(device, false, () => {}, operation.profile);
+  device.commands.length = 0;
+  return applyPreparedPlan(device, operation, progress, options);
 }
 
 test("op2 uses word addresses and inclusive final word", () => {
@@ -143,7 +149,8 @@ test("direct read infers the size class from the menu", async () => {
     false,
     () => {},
   );
-  assert.equal(large.recognized, true);
+  // The two old signature bytes alone no longer count as a complete GBA header.
+  assert.equal(large.recognized, false);
   assert.equal(large.profile.model, 2);
   assert.equal(large.profile.inferred, true);
   const small = await readCartridge(
@@ -169,14 +176,11 @@ test("direct read infers the size class from the menu", async () => {
 });
 
 test("cold connect uses the announced card type to write its SHOW image", async () => {
-  const show = await readFile(
-    new URL("../public/show1.bin", import.meta.url),
-  );
   const original = globalThis.fetch;
-  let requested;
+  const requested = [];
   globalThis.fetch = async (url) => {
-    requested = url;
-    return new Response(show);
+    requested.push(url);
+    return new Response(await readFile(new URL("../public" + url, import.meta.url)));
   };
   try {
     const device = new UsbCart(directory(), boot, 1);
@@ -184,7 +188,7 @@ test("cold connect uses the announced card type to write its SHOW image", async 
     const snapshot = await readCartridge(device, true, (stage) =>
       stages.push(stage),
     );
-    assert.equal(requested, "/show1.bin");
+    assert.ok(requested.includes("/show1.bin"));
     assert.equal(snapshot.profile.model, 1);
     assert.equal(stages[0], "initializing");
     assert.equal(stages.includes("reading"), true);
@@ -192,7 +196,8 @@ test("cold connect uses the announced card type to write its SHOW image", async 
     assert.equal(device.outputs.filter((size) => size === 0).length, 2);
     assert.deepEqual(device.commands, [
       { op: 2, address: 0x20000, length: 0x20000 },
-      { op: 2, address: 0, length: 192 },
+      { op: 2, address: 0, length: 0x20000 },
+    { op: 2, address: 0, length: 0x20000 },
     ]);
     assert.equal(device.opened, false);
   } finally {
@@ -218,10 +223,11 @@ test("direct write checks menu and identity, verifies ROM before menu and ends a
   );
   const romWrite = device.commands.indexOf(writes[0]);
   const menuWrite = device.commands.indexOf(writes[1]);
-  // Only the menu and 192-byte identity are read before the first write.
+  // Menu and two complete boot reads precede the first write.
   assert.deepEqual(device.commands.slice(0, romWrite), [
     { op: 2, address: 0x20000, length: 0x20000 },
-    { op: 2, address: 0, length: 192 },
+    { op: 2, address: 0, length: 0x20000 },
+    { op: 2, address: 0, length: 0x20000 },
   ]);
   assert.ok(
     device.commands
@@ -235,17 +241,17 @@ test("direct write checks menu and identity, verifies ROM before menu and ends a
   assert.equal(device.opened, false);
 });
 
-test("read-back is off by default and no reads follow the first write", async () => {
+test("read-back defaults on for ROM and is mandatory for menu and boot", async () => {
   const device = new UsbCart(directory(), boot);
   const stages = [];
   await applyPlan(device, plan(directory()), (stage) => stages.push(stage));
   const firstWrite = device.commands.findIndex((command) => command.op === 1);
   assert.equal(
     device.commands.slice(firstWrite).some((command) => command.op === 2),
-    false,
+    true,
   );
-  assert.equal(stages.includes("verifyingRom"), false);
-  assert.equal(stages.includes("verifyingMenu"), false);
+  assert.equal(stages.includes("verifyingRom"), true);
+  assert.equal(stages.includes("verifyingMenu"), true);
   assert.deepEqual(
     device.commands
       .filter((command) => command.op === 1)
@@ -255,7 +261,7 @@ test("read-back is off by default and no reads follow the first write", async ()
   assert.equal(device.commands.at(-1).op, 7);
 });
 
-test("device write status is checked with read-back off", async () => {
+test("abnormal write-ready status stops before the first payload", async () => {
   const device = new UsbCart(directory(), boot);
   const emit = device.emit.bind(device);
   device.emit = (value) => emit(value === 1 ? 0xee : value);
@@ -401,11 +407,11 @@ test("delete-to-end only writes the menu with either verification setting", asyn
     assert.deepEqual(device.get(0x07ff0000, save.length), save);
     assert.equal(stages.includes("writingRom"), false);
     assert.equal(stages.includes("verifyingRom"), false);
-    assert.equal(stages.includes("verifyingMenu"), verifyAfterWrite);
+    assert.equal(stages.includes("verifyingMenu"), true);
     const firstWrite = device.commands.findIndex((command) => command.op === 1);
     assert.equal(
       device.commands.slice(firstWrite).some((command) => command.op === 2),
-      verifyAfterWrite,
+      true,
     );
     assert.equal(device.commands.at(-1).op, 7);
     assert.equal(device.opened, false);

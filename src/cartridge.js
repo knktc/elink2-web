@@ -1,3 +1,4 @@
+import { validateFrame, validateWrite, journal, persistBackup, buildId } from "./safety.js";
 import { encodeMenuTitle, renderMenuTitle } from "./menu-title.js";
 // Ported from elink2/mac-tool/webusb-demo.html. USB framing and ROM/menu encoding
 // follow the existing prototype. The UI only consumes snapshots and write plans.
@@ -66,6 +67,13 @@ export function profileFor(model) {
   if (!profile) throw new Error("model");
   return profile;
 }
+function checkedProfile(profile) {
+  const known = profiles[profile?.model];
+  if (!known || profile.inferred || ["window", "romEnd", "show", "showHash"].some(key => profile[key] !== known[key])) throw new Error("model");
+  return Object.freeze({ ...known });
+}
+for (const profile of Object.values(profiles)) Object.freeze(profile);
+Object.freeze(profiles);
 export function windowSize(profile) {
   return profile.window;
 }
@@ -104,6 +112,9 @@ async function withTimeout(promise, milliseconds) {
 
 async function sendBulk(device, bytes) {
   const result = await withTimeout(device.transferOut(2, bytes), 3000);
+  const context = contexts.get(device);
+  if (bytes.byteLength !== blockSize || context?.phase === "initializing" || result.status !== "ok" || result.bytesWritten !== bytes.byteLength)
+    journal("usbOut", { session: context?.id, phase: context?.phase, requested: bytes.byteLength, written: result.bytesWritten, status: result.status });
   if (result.status !== "ok" || result.bytesWritten !== bytes.byteLength)
     throw new Error("transfer");
 }
@@ -241,7 +252,7 @@ export function allocateRom(menu, size, replaceSlot, profile) {
   const length = Math.ceil(size / menuLength) * menuLength;
   if (replaceSlot !== undefined) {
     const replaced = parseDirectory(menu)[replaceSlot];
-    if (!replaced) throw new Error("missingGame");
+    if (!Number.isInteger(replaceSlot) || !replaced) throw new Error("missingGame");
     if (replaced.address % menuLength !== 0) {
       throw new Error("alignment");
     }
@@ -251,13 +262,14 @@ export function allocateRom(menu, size, replaceSlot, profile) {
     return { slot: replaceSlot, address: replaced.address, length, replaced };
   }
   if (slot === slotCount) throw new Error("slotsFull");
-  if (length > available) {
+  if (length > available || address + length > allocationLimit(profile, slot + 1)) {
     throw new Error("space");
   }
   return { slot, address, length };
 }
 
 export function operationFrame(op, address, length) {
+  validateFrame(op, address, length);
   const frame = new DataView(new ArrayBuffer(16));
   frame.setUint16(0, op, true);
   if (length) {
@@ -280,7 +292,9 @@ function watchWriteStatus(device) {
           throw new Error("status");
         }
         if (queue.length >= 256) throw new Error("status");
-        queue.push(result.data.getUint8(0));
+        const value = result.data.getUint8(0);
+        journal("statusPacket", { session: contexts.get(device)?.id, phase: contexts.get(device)?.phase, value });
+        queue.push(value);
       }
     } catch (error) {
       if (!stopped) failure = error;
@@ -308,6 +322,11 @@ function watchWriteStatus(device) {
 }
 
 async function readRange(device, status, address, length, progress = () => {}) {
+  const context = contexts.get(device);
+  if (context.phase !== "ready") throw new Error("protocolState");
+  validateFrame(2, address, length);
+  journal("command", { session: context.id, op: 2, address, length });
+  context.phase = "reading";
   status.check();
   await sendBulk(device, operationFrame(2, address, length));
   const data = new Uint8Array(length);
@@ -324,21 +343,32 @@ async function readRange(device, status, address, length, progress = () => {}) {
     );
     progress(offset + size, length);
   }
+  journal("readComplete", { session: context.id, address, length, received: data.length });
+  context.phase = "ready";
   return data;
 }
 
-async function writeRange(device, status, address, bytes, progress) {
+async function writeRange(device, status, address, bytes, progress, profile, purpose) {
+  const context = contexts.get(device);
+  if (context.phase !== "ready") throw new Error("protocolState");
+  validateWrite(profile, romEnd(profile), purpose, address, bytes.length);
   await pause(500);
   status.check();
   status.clear();
+  journal("command", { session: context.id, op: 1, purpose, address, length: bytes.length });
+  context.phase = "awaitingReady";
   await sendBulk(device, operationFrame(1, address, bytes.length));
   for (let offset = 0; offset < bytes.length; offset += menuLength) {
     const ready = await status.next(performance.now() + 8000);
     if (ready < 1 || ready > 10) throw new Error("writeStatus");
+    journal("status", { session: context.id, value: ready, offset });
+    context.phase = "payload";
     for (let chunk = offset; chunk < offset + menuLength; chunk += blockSize) {
       status.check();
       await sendBulk(device, bytes.subarray(chunk, chunk + blockSize));
     }
+    journal("payload", { session: context.id, done: offset + menuLength, total: bytes.length });
+    context.phase = "awaitingCompletion";
     progress(offset + menuLength, bytes.length);
   }
   const deadline = performance.now() + 5000;
@@ -349,6 +379,8 @@ async function writeRange(device, status, address, bytes, progress) {
       throw new Error("writeStatus");
     }
   } while (value !== 0x55);
+  journal("status", { session: context.id, value });
+  context.phase = "ready";
 }
 
 // Canonical GBA logo from the native writer's normalized header.
@@ -405,14 +437,26 @@ function buildRow(menu, profile, slot, address, length, title, replace) {
 }
 
 export async function prepareGamePlan(plan) {
-  const { menu, profile } = plan;
+  if (!plan || ![undefined, "rom", "truncate"].includes(plan.kind)) throw new Error("plan");
+  const profile = checkedProfile(plan.profile);
+  if (!(plan.menu instanceof Uint8Array) || plan.menu.length !== menuLength) throw new Error("directorySize");
+  const menu = plan.menu.slice();
   getRomSpace(menu, profile);
   if (plan.kind === "truncate") {
-    return { candidate: createTruncatePlan(menu, plan.slot, profile).candidate };
+    return { candidate: createTruncatePlan(menu, plan.slot, profile).candidate, menu, profile };
   }
-  const { slot, address, length, replaced } = plan.allocation;
+  const supplied = { ...plan.allocation };
+  const file = plan.file;
+  const title = plan.title;
+  const allocation = allocateRom(menu, file?.size, supplied.replaced ? supplied.slot : undefined, profile);
+  if (["slot", "address", "length"].some(key => supplied[key] !== allocation[key]) || Boolean(supplied.replaced) !== Boolean(allocation.replaced)) throw new Error("plan");
+  if (supplied.replaced && ["slot", "address", "length", "saveAddress"].some(key => supplied.replaced[key] !== allocation.replaced[key])) throw new Error("plan");
+  const { slot, address, length, replaced } = allocation;
+  validateWrite(profile, romEnd(profile), "rom", address, length);
+  const source = new Uint8Array(await file.arrayBuffer());
+  if (source.length !== file.size) throw new Error("romSize");
   const payload = new Uint8Array(length).fill(0xff);
-  payload.set(new Uint8Array(await plan.file.arrayBuffer()));
+  payload.set(source);
   payload.set(gbaLogo, 4);
   payload[0xb4] = 0x80;
   payload[0xbd] = -payload
@@ -425,10 +469,11 @@ export async function prepareGamePlan(plan) {
     slot,
     address,
     length,
-    plan.title,
+    title,
     Boolean(replaced),
   );
-  return { candidate, payload };
+  getRomSpace(candidate, profile);
+  return { candidate, payload, allocation, menu, profile };
 }
 
 export function selectDevice() {
@@ -436,27 +481,69 @@ export function selectDevice() {
   return navigator.usb.requestDevice({ filters: [target] });
 }
 
-const blockedDevices = new WeakSet();
-
+let blockedDevices = new WeakSet();
+const contexts = new WeakMap();
+let baselines = new WeakMap();
+const activeDevices = new Set();
+globalThis.navigator?.usb?.addEventListener("disconnect", ({ device }) => {
+  baselines.delete(device);
+  // An idle unplug is normal. An active transfer remains uncertain.
+  if (contexts.has(device)) blockedDevices.add(device);
+});
+let sequence = 0;
+const quarantineKey = "elink-uncertain-session-v1";
+function quarantine() {
+  if (typeof window !== "undefined") sessionStorage.setItem(quarantineKey, "1");
+}
+export function resetConnectionAfterPowerCycle() {
+  if (activeDevices.size) throw new Error("deviceBusy");
+  // Explicit user acknowledgement only; never a retry/fallback inside USB code.
+  journal("connectionReset", { reason: "userAcknowledgedPowerCycle" });
+  if (typeof window !== "undefined") sessionStorage.removeItem(quarantineKey);
+  blockedDevices = new WeakSet();
+  baselines = new WeakMap();
+}
 async function session(device, task) {
-  if (blockedDevices.has(device)) throw new Error("reconnectRequired");
-  let status;
-  try {
-    await device.open();
-    await claimCartridge(device);
-    return await task(() => (status = watchWriteStatus(device)));
-  } finally {
-    status?.stop();
-    if (device.opened) {
-      try {
-        await withTimeout(device.close(), 4000);
-      } catch {
-        // An unfinished transfer must never share a new session with another command.
+  if (blockedDevices.has(device) || contexts.has(device) ||
+      (typeof window !== "undefined" && sessionStorage.getItem(quarantineKey))) throw new Error("reconnectRequired");
+  const run = async () => {
+    if (contexts.has(device)) throw new Error("deviceBusy");
+    const context = { id: Date.now() + "-" + (++sequence), phase: "opening" };
+    contexts.set(device, context);
+    activeDevices.add(device);
+    let status;
+    try {
+      journal("session", { session: context.id });
+      await device.open();
+      await claimCartridge(device);
+      context.phase = "ready";
+      return await task(() => (status = watchWriteStatus(device)));
+    } catch (error) {
+      // Close does not prove cancellation of a partially accepted USB command.
+      if (!["changed", "identity", "model", "layout", "directorySize", "backupStorage", "descriptor", "configuration"].includes(error.message) || context.phase !== "ready") {
         blockedDevices.add(device);
-        throw new Error("reconnectRequired");
+        baselines.delete(device);
+        try { quarantine(); } catch { /* In-memory block remains. */ }
       }
+      try { journal("failure", { session: context.id, phase: context.phase, error: error.message }); } catch { /* Preserve original error. */ }
+      throw error;
+    } finally {
+      status?.stop();
+      try {
+        if (device.opened) await withTimeout(device.close(), 4000);
+      } catch {
+        blockedDevices.add(device);
+        baselines.delete(device);
+        try { quarantine(); } catch { /* In-memory block remains. */ }
+        throw new Error("reconnectRequired");
+      } finally { contexts.delete(device); activeDevices.delete(device); }
     }
-  }
+  };
+  if (globalThis.navigator?.locks) return navigator.locks.request("elink-usb-session", { ifAvailable: true }, lock => {
+    if (!lock) throw new Error("deviceBusy");
+    return run();
+  });
+  return run();
 }
 
 async function claimCartridge(device) {
@@ -514,6 +601,7 @@ async function readModel(device, milliseconds) {
     if (packet.status !== "ok" || !packet.data?.byteLength)
       throw new Error("status");
     const value = packet.data.getUint8(0);
+    journal("modelPacket", { session: contexts.get(device)?.id, value });
     if (value >= 1 && value <= 10) return value;
     if (value !== 0x55) throw new Error("status");
   }
@@ -522,14 +610,27 @@ async function readModel(device, milliseconds) {
 // The known elink2 boot header or any GBA boot header (ARM branch plus 0x96 at
 // 0xb2) is accepted, so original elink carts stay writable.
 function isGbaHeader(boot) {
-  const word = boot[0] | (boot[1] << 8) | (boot[2] << 16) | (boot[3] << 24);
-  return boot[0xb2] === 0x96 && ((word >>> 24) & 0xf) === 0xa;
+  return boot.length >= 192 && boot[3] === 0xea && boot[0xb2] === 0x96 &&
+    gbaLogo.every((byte, index) => boot[index + 4] === byte) &&
+    (boot.subarray(0xa0, 0xbe).reduce((sum, byte) => sum + byte, 0x19) & 255) === 0;
 }
 
-export async function readCartridge(device, cold, progress) {
+export async function readCartridge(device, cold, progress, knownProfile) {
+  // Validate all potential resources before the first USB packet, including ZLP.
+  const initializers = new Map();
+  if (cold) for (const profile of Object.values(profiles)) {
+    if (initializers.has(profile.show)) continue;
+    const response = await fetch(profile.show);
+    if (!response.ok) throw new Error("initializer");
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    if (bytes.length !== menuLength || await sha256(bytes) !== profile.showHash) throw new Error("initializer");
+    initializers.set(profile.show, bytes);
+  }
   return session(device, async (startStatus) => {
-    let profile = null;
+    let profile = knownProfile && !knownProfile.inferred ? checkedProfile(knownProfile) : null;
     if (cold) {
+      contexts.get(device).phase = "initializing";
+      journal("initializerIntent", { session: contexts.get(device).id });
       progress("initializing");
       const handshake = readModel(device, 10000);
       void handshake.catch(() => {});
@@ -542,32 +643,42 @@ export async function readCartridge(device, cold, progress) {
         throw new Error(error.message === "timeout" ? "model" : error.message);
       }
       profile = profileFor(model);
-      const response = await fetch(profile.show);
-      if (!response.ok) throw new Error("initializer");
-      const show = new Uint8Array(await response.arrayBuffer());
+      const show = initializers.get(profile.show);
       if (
         show.length !== menuLength ||
         (await sha256(show)) !== profile.showHash
       )
         throw new Error("initializer");
+      journal("initializerValidated", { session: contexts.get(device).id, model, hash: profile.showHash, length: show.length });
       for (let offset = 0; offset < show.length; offset += blockSize) {
         await sendBulk(device, show.subarray(offset, offset + blockSize));
       }
       await sendBulk(device, new Uint8Array(0));
       await pause(1000);
+      contexts.get(device).phase = "ready";
     }
     const status = startStatus();
     progress("reading");
     const menu = await readRange(device, status, menuAddress, menuLength);
-    const boot = await readRange(device, status, 0, 192);
+    const boot = await readRange(device, status, 0, menuLength);
+    await verify(device, status, 0, boot);
     status.check();
     const entries = parseDirectory(menu);
-    const known = (await sha256(boot)) === bootHash;
-    const recognized = known || isGbaHeader(boot);
+    // Reference for this recovered card only; never require this hash on all ELinks.
+    const hash = await sha256(boot);
+    if (hash === "78954e06e26b273e37276988925e779451afc23fa5f36d3889a4c580245dd117") {
+      if (profile && profile.model !== 3) throw new Error("identity");
+      profile = profiles[3];
+    }
+    const known = (await sha256(boot.subarray(0, 192))) === bootHash;
     if (!profile)
-      profile = known ? profiles[4] : inferredProfile(entries);
+      profile = known ? { ...profiles[4], inferred: true } : inferredProfile(entries);
     if (!profile) throw new Error("model");
-    return { menu, profile, recognized };
+    const backup = { id: hash + "-" + await sha256(menu), buildId, date: new Date().toISOString(), boot: boot.slice(), menu: menu.slice(), model: profile.model, bootHash: hash, afterInitializer: cold };
+    await withTimeout(persistBackup(backup), 4000);
+    journal("backup", { id: backup.id, bootHash: hash, model: profile.model, afterInitializer: cold });
+    baselines.set(device, { boot: boot.slice(), menu: menu.slice(), profile: { ...profile } });
+    return { menu, profile, boot: boot.slice(), bootHash: hash, recognized: isGbaHeader(boot), backupId: backup.id };
   });
 }
 
@@ -587,24 +698,30 @@ export async function applyPlan(
   device,
   plan,
   progress,
-  { verifyAfterWrite = false } = {},
+  { verifyAfterWrite = true } = {},
 ) {
   let writing = false;
   try {
-    const { candidate, payload } = await prepareGamePlan(plan);
+    const { candidate, payload, allocation, menu, profile } = await prepareGamePlan(plan);
+    const baseline = baselines.get(device);
+    if (!baseline || baseline.profile.inferred || baseline.profile.model !== profile.model) throw new Error("baselineRequired");
+    if (await sha256(menu) !== await sha256(baseline.menu)) throw new Error("changed");
     await session(device, async (startStatus) => {
       const status = startStatus();
       progress("checking");
-      await verify(device, status, menuAddress, plan.menu);
-      const boot = await readRange(device, status, 0, 192);
-      if ((await sha256(boot)) !== bootHash && !isGbaHeader(boot))
-        throw new Error("identity");
+      await verify(device, status, menuAddress, menu);
+      const boot = await readRange(device, status, 0, menuLength);
+      if (!isGbaHeader(boot)) throw new Error("identity");
+      if (await sha256(boot) !== await sha256(baseline.boot)) throw new Error("changed");
+      await verify(device, status, 0, boot);
+      journal("writeIntent", { session: contexts.get(device).id, model: profile.model, bootHash: await sha256(boot), menuHash: await sha256(menu), candidateHash: await sha256(candidate), payloadHash: payload ? await sha256(payload) : null, verifyAfterWrite });
       if (payload) {
-        const { address, length } = plan.allocation;
+        const { address, length } = allocation;
         // Invalidate the session even if the command fails before its first payload.
         writing = true;
         await writeRange(device, status, address, payload, (done, total) =>
           progress("writingRom", done, total),
+          profile, "rom",
         );
         if (verifyAfterWrite) {
           progress("verifyingRom", 0, length);
@@ -613,22 +730,32 @@ export async function applyPlan(
           );
         }
       }
+      await verify(device, status, 0, boot);
       progress("writingMenu");
       writing = true;
       await writeRange(device, status, menuAddress, candidate, (done, total) =>
         progress("writingMenu", done, total),
+        profile, "menu",
       );
-      if (verifyAfterWrite) {
+      {
         progress("verifyingMenu");
         await verify(device, status, menuAddress, candidate);
         await verify(device, status, 0, boot);
       }
       await pause(500);
       status.check();
+      journal("command", { session: contexts.get(device).id, op: 7, address: 0, length: 0 });
+      contexts.get(device).phase = "rebooting";
+      baselines.delete(device);
       await sendBulk(device, operationFrame(7, 0, 0));
       // No further reads after op7. Reboot and start a fresh connection.
     });
   } catch (error) {
+    if (writing) {
+      blockedDevices.add(device);
+      baselines.delete(device);
+      try { quarantine(); } catch { /* In-memory block remains. */ }
+    }
     error.writingStarted = writing;
     throw error;
   }
