@@ -1,9 +1,10 @@
 // A sparse in-memory cart for protocol tests, with independent interrupt and bulk pipes.
 export class UsbCart {
-  constructor(menu, boot = new Uint8Array(192)) {
+  constructor(menu, boot = new Uint8Array(192), model = 4) {
     this.blocks = new Map();
     this.set(0, boot);
     this.set(0x20000, menu);
+    this.model = model;
     this.configuration = {
       configurationValue: 1,
       interfaces: [
@@ -39,6 +40,7 @@ export class UsbCart {
     this.commands = [];
     this.frames = [];
     this.interrupts = [];
+    this.outputs = [];
     this.waiter = null;
     this.opened = false;
     this.corruptWrites = false;
@@ -62,6 +64,8 @@ export class UsbCart {
   }
   async open() {
     this.opened = true;
+    // Original elink cartridges announce their card type when the session opens.
+    if (this.model) this.interrupts.push(this.model);
   }
   async claimInterface() {}
   async close() {
@@ -95,6 +99,7 @@ export class UsbCart {
   async transferOut(endpoint, input) {
     const bytes =
       input instanceof DataView ? new Uint8Array(input.buffer) : input;
+    this.outputs.push(bytes.length);
     if (this.remaining > 0) {
       this.set(this.writeAddress, bytes);
       if (this.corruptWrites)
@@ -129,6 +134,7 @@ export class UsbCart {
 
 export function directory(
   entries = [{ address: 0x40000, length: 0x20000, title: "TEST GAME" }],
+  saveBase = 0x07ff0000,
 ) {
   const menu = new Uint8Array(0x20000);
   const view = new DataView(menu.buffer);
@@ -137,7 +143,7 @@ export function directory(
     view.setUint16(offset, 1, true);
     view.setUint32(offset + 0x10, entry.address, true);
     view.setUint32(offset + 0x14, entry.length, true);
-    view.setUint32(offset + 0x18, 0x07ff0000 - slot * 0x10000, true);
+    view.setUint32(offset + 0x18, saveBase - slot * 0x10000, true);
     menu.set(new TextEncoder().encode(entry.title || "GAME"), offset + 0x1c);
   });
   return menu;

@@ -1,3 +1,4 @@
+import { diagnosticLog, journal, buildId, latestBackup } from "./safety.js";
 import {
   defaultMenuTitle,
   encodeMenuTitle,
@@ -7,6 +8,7 @@ import {
 import "./style.css";
 import {
   selectDevice,
+  resetConnectionAfterPowerCycle,
   readCartridge,
   parseDirectory,
   allocateRom,
@@ -38,6 +40,10 @@ const supported = Boolean(
 const state = {
   device: null,
   snapshot: null,
+  boot: null,
+  backupId: null,
+  bootHash: null,
+  profile: null,
   recognized: false,
   busy: false,
   phase: "",
@@ -47,7 +53,7 @@ const state = {
   replaceSlot: undefined,
   plan: null,
   preview: null,
-  verifyAfterWrite: false,
+  verifyAfterWrite: true,
   error: null,
   result: null,
   resultKind: "rom",
@@ -75,6 +81,7 @@ function color(slot) {
 }
 function log(key, detail = "") {
   state.log.push({ time: new Date().toISOString(), stage: key, detail });
+  try { journal("ui", { stage: key, detail }); } catch { /* Protocol persistence still blocks writes; export retains UI events. */ }
 }
 function progress(phase, done, total) {
   state.phase = phase;
@@ -95,6 +102,10 @@ function saveFile(blob, name) {
 }
 function clearCart() {
   state.snapshot = null;
+  state.boot = null;
+  state.backupId = null;
+  state.bootHash = null;
+  state.profile = null;
   state.recognized = false;
   state.device = null;
   state.plan = null;
@@ -102,9 +113,11 @@ function clearCart() {
   state.selected = null;
 }
 function readOnlyReason() {
-  if (!state.recognized) return new Error("identity");
+  if (state.profile?.inferred) return new Error("model");
+  if (!state.boot) return new Error("baselineRequired");
+  if (!state.recognized || !state.profile) return new Error("identity");
   try {
-    getRomSpace(state.snapshot);
+    getRomSpace(state.snapshot, state.profile);
   } catch (error) {
     return error;
   }
@@ -113,7 +126,7 @@ function readOnlyReason() {
 function render() {
   document.documentElement.lang = getLocale() === "zh" ? "zh-CN" : "en";
   app.innerHTML = `
-    <header class="header"><div class="brand" aria-label="elink2-web"><img src="/cart.svg" width="37" height="37" alt=""><span class="brand-name" aria-hidden="true">elink2</span><span class="brand-badge" aria-hidden="true">web</span></div>
+    <header class="header"><div class="brand" aria-label="elink / elink2 web"><img src="/cart.svg" width="37" height="37" alt=""><span class="brand-name" aria-hidden="true">elink / elink2</span><span class="brand-badge" aria-hidden="true">web</span></div>
       <div class="header-actions"><span class="connection ${state.snapshot ? "online" : ""}"><i></i>${label(state.snapshot ? "connected" : "disconnected")}</span>
       <select id="language" aria-label="${label("language")}"><option value="zh" ${getLocale() === "zh" ? "selected" : ""}>中文</option><option value="en" ${getLocale() === "en" ? "selected" : ""}>English</option></select>
       ${state.snapshot ? `<button class="quiet" id="disconnect" ${state.busy ? "disabled" : ""}>${label("disconnect")}</button>` : ""}
@@ -125,8 +138,10 @@ function render() {
       ${state.error && !state.modal ? errorBanner() : ""}
       <details class="diagnostics"><summary>${label("diagnostics")}</summary><div class="diagnostic-actions">
         ${state.snapshot ? `<button id="menu-backup" class="secondary">${label("menuBackup")}</button>` : ""}
+        ${state.boot ? `<button class="secondary" id="boot-backup">${label("bootBackup")}</button>` : ""}
+        <button class="secondary" id="saved-backup">${label("savedBackup")}</button>
         <button class="secondary" id="logs">${label("logs")}</button></div><p class="muted small">${label("local")}</p></details>
-    </main><footer>${label("source")} <span class="footer-credit">· by <a href="${getLocale() === "en" ? "https://knktc.com/en/" : "https://knktc.com"}" target="_blank" rel="noopener noreferrer">knktc</a></span></footer><dialog id="operation-dialog" aria-labelledby="dialog-title"></dialog>`;
+    </main><footer>${label("source")} <span class="small">${buildId}</span> <span class="footer-credit">· by <a href="${getLocale() === "en" ? "https://knktc.com/en/" : "https://knktc.com"}" target="_blank" rel="noopener noreferrer">knktc</a></span></footer><dialog id="operation-dialog" aria-labelledby="dialog-title"></dialog>`;
   document.querySelector("#language").onchange = (event) => {
     setLocale(event.target.value);
     render();
@@ -175,18 +190,42 @@ function render() {
         });
     };
   });
+  document.querySelector("#saved-backup").onclick = async () => {
+    try {
+      const backup = await latestBackup();
+      saveFile(new Blob([JSON.stringify({ ...backup, boot: Array.from(backup.boot), menu: Array.from(backup.menu) })], { type: "application/json" }), "elink-boot-menu-backup.json");
+    } catch (error) { state.error = error; render(); }
+  };
+  document.querySelector("#reset-connection")?.addEventListener("click", () => {
+    if (state.busy) return;
+    try {
+      resetConnectionAfterPowerCycle();
+      clearCart();
+      state.error = null;
+      state.result = null;
+    } catch (error) { state.error = error; }
+    render();
+  });
+  document.querySelector("#export-current-backup")?.addEventListener("click", () => {
+    saveFile(new Blob([JSON.stringify({
+      id: state.backupId, buildId, exportedAt: new Date().toISOString(),
+      model: state.profile.model, bootHash: state.bootHash,
+      boot: Array.from(state.boot), menu: Array.from(state.snapshot),
+    })], { type: "application/json" }), "elink-boot-menu-backup.json");
+  });
   document.querySelector("#logs").onclick = () =>
     saveFile(
-      new Blob([JSON.stringify(state.log, null, 2)], {
+      new Blob([JSON.stringify({ buildId, ui: state.log, protocol: diagnosticLog() }, null, 2)], {
         type: "application/json",
       }),
-      "elink2-log.json",
+      "elink-log.json",
     );
   document
     .querySelector("#menu-backup")
     ?.addEventListener("click", () =>
-      saveFile(new Blob([state.snapshot]), "elink2-menu.bin"),
+      saveFile(new Blob([state.snapshot]), "elink-menu.bin"),
     );
+  document.querySelector("#boot-backup")?.addEventListener("click", () => saveFile(new Blob([state.boot]), "elink-boot128.bin"));
   document.querySelector("#retry")?.addEventListener("click", () => {
     state.error = null;
     state.result = null;
@@ -220,17 +259,19 @@ function connection() {
 function dashboard() {
   let map;
   try {
-    map = storageMap(state.snapshot);
+    map = storageMap(state.snapshot, state.profile);
   } catch {
     /* A readable unknown directory can still be listed. */
   }
   const entries = parseDirectory(state.snapshot);
   const reason = readOnlyReason();
-  return `<section class="dashboard"><div class="section-heading"><div><p class="eyebrow">elink2-web</p><h1>${label("overview")}</h1></div>
+  const capacity = windowSize(state.profile);
+  return `<section class="dashboard"><div class="section-heading"><div><p class="eyebrow">${escape(state.profile.name)}</p><h1>${label("overview")}</h1></div>
     <button id="refresh" class="secondary" ${state.busy ? "disabled" : ""}>↻ ${label("refresh")}</button></div>
+    ${state.backupId ? `<section class="notice success" role="status"><strong>${label("autoBackupSaved")}</strong><p>${label("autoBackupBody")}</p><div class="diagnostic-actions"><button id="export-current-backup" class="secondary" ${state.busy ? "disabled" : ""}>${label("exportCurrentBackup")}</button></div></section>` : ""}
     ${
       map
-        ? `<div class="stats"><article><span>${label("addressWindow")}</span><strong>${size(windowSize)}</strong></article><article><span>${label("used")}</span><strong>${size(map.used)}</strong></article><article><span>${label("available")}</span><strong>${size(map.space.available)}</strong></article></div>
+        ? `<div class="stats"><article><span>${label("cartType")}</span><strong>${escape(state.profile.name)}</strong></article><article><span>${label("addressWindow")}</span><strong>${size(capacity)}</strong></article><article><span>${label("used")}</span><strong>${size(map.used)}</strong></article><article><span>${label("available")}</span><strong>${size(map.space.available)}</strong></article></div>${state.profile.inferred ? `<p class="muted small">${label("modelInferred")}</p>` : ""}
       <section class="storage-card"><div class="storage-map" role="group" aria-label="${label("mapLabel")}">${map.regions
         .map((region) => {
           const game = region.kind === "game";
@@ -240,8 +281,8 @@ function dashboard() {
           const detail = game
             ? `${String(region.slot + 1).padStart(2, "0")} · ${text}`
             : text;
-          const style = `width:${(region.length / windowSize) * 100}%;${game ? `--game-color:${color(region.slot)};background:${color(region.slot)}` : ""}`;
-          return `<${game ? "button" : "div"} class="segment ${region.kind} ${game && state.selected === region.slot ? "selected" : ""}" style="${style}" title="${escape(`${detail} · ${size(region.length)}`)}" ${game ? `data-slot="${region.slot}" aria-label="${escape(`${detail}, ${size(region.length)}`)}" aria-pressed="${state.selected === region.slot}"` : `role="img" aria-label="${escape(`${detail}, ${size(region.length)}`)}"`}>${region.kind === "reserved" || region.kind === "saves" ? "" : `<span>${escape(text)}</span>`}${region.length > windowSize / 12 ? `<small>${size(region.length)}</small>` : ""}</${game ? "button" : "div"}>`;
+          const style = `width:${(region.length / capacity) * 100}%;${game ? `--game-color:${color(region.slot)};background:${color(region.slot)}` : ""}`;
+          return `<${game ? "button" : "div"} class="segment ${region.kind} ${game && state.selected === region.slot ? "selected" : ""}" style="${style}" title="${escape(`${detail} · ${size(region.length)}`)}" ${game ? `data-slot="${region.slot}" aria-label="${escape(`${detail}, ${size(region.length)}`)}" aria-pressed="${state.selected === region.slot}"` : `role="img" aria-label="${escape(`${detail}, ${size(region.length)}`)}"`}>${region.kind === "reserved" || region.kind === "saves" ? "" : `<span>${escape(text)}</span>`}${region.length > capacity / 12 ? `<small>${size(region.length)}</small>` : ""}</${game ? "button" : "div"}>`;
         })
         .join("")}</div><div class="map-labels">${map.regions
         .filter(
@@ -249,11 +290,11 @@ function dashboard() {
         )
         .map(
           (region) =>
-            `<div class="edge-label ${region.kind === "saves" ? "end" : "start"}" style="left:${((region.address + region.length / 2) / windowSize) * 100}%"><span>${label(region.kind)}</span><span class="muted">${size(region.length)}</span></div>`,
+            `<div class="edge-label ${region.kind === "saves" ? "end" : "start"}" style="left:${((region.address + region.length / 2) / capacity) * 100}%"><span>${label(region.kind)}</span><span class="muted">${size(region.length)}</span></div>`,
         )
         .join(
           "",
-        )}</div><div class="ruler"><span>0</span><span>256</span><span>512</span><span>768</span><span>1024 Mbit</span></div>
+        )}</div><div class="ruler">${[0, 0.25, 0.5, 0.75, 1].map((fraction, index) => `<span>${index === 0 ? "0" : size(capacity * fraction)}</span>`).join("")}</div>
       <div class="legend"><span><i class="reserved"></i>${label("reserved")}</span><span><i class="game-key"></i>${label("games")}</span><span><i class="gap"></i>${label("gap")}</span><span><i class="free"></i>${label("free")}</span><span><i class="saves"></i>${label("saves")}</span></div>
       </section>`
         : ""
@@ -267,7 +308,7 @@ function dashboard() {
 }
 
 function errorBanner() {
-  return `<section class="notice error" role="alert"><strong>${label("errorTitle")}</strong><p>${escape(errorText(state.error))}</p><details><summary>${label("errorDetail")}</summary><code>${escape(state.error.message)}</code></details></section>`;
+  return `<section class="notice error" role="alert"><strong>${label("errorTitle")}</strong><p>${escape(errorText(state.error))}</p>${state.error.message === "reconnectRequired" ? `<p>${label("resetConnectionHint")}</p><button class="secondary" id="reset-connection" ${state.busy ? "disabled" : ""}>${label("resetConnection")}</button>` : ""}<details><summary>${label("errorDetail")}</summary><code>${escape(state.error.message)}</code></details></section>`;
 }
 function resultBanner() {
   const failed = state.result === "recovery";
@@ -286,6 +327,7 @@ function resultBanner() {
 async function connect(cold, reuse = false) {
   if (state.busy || !supported) return;
   const existing = reuse ? state.device : null;
+  const knownProfile = reuse ? state.profile : undefined;
   state.busy = true;
   state.error = null;
   state.result = null;
@@ -302,8 +344,12 @@ async function connect(cold, reuse = false) {
   try {
     const device = await selection;
     state.device = device;
-    const snapshot = await readCartridge(device, cold, progress);
+    const snapshot = await readCartridge(device, cold, progress, knownProfile);
     state.snapshot = snapshot.menu;
+    state.boot = snapshot.boot;
+    state.backupId = snapshot.backupId;
+    state.bootHash = snapshot.bootHash;
+    state.profile = snapshot.profile;
     state.recognized = snapshot.recognized;
     log("read", await sha256(snapshot.menu));
   } catch (error) {
@@ -321,9 +367,9 @@ function openOperation(slot, opener, truncate = false) {
   modalOpener = truncate ? `truncate-${slot}` : opener.id || `replace-${slot}`;
   state.modal = true;
   state.replaceSlot = slot;
-  state.verifyAfterWrite = false;
+  state.verifyAfterWrite = true;
   state.plan = truncate
-    ? createTruncatePlan(state.snapshot.slice(), slot)
+    ? createTruncatePlan(state.snapshot.slice(), slot, state.profile)
     : null;
   state.preview = null;
   state.error = null;
@@ -448,8 +494,10 @@ function renderDialog() {
           state.snapshot,
           file.size,
           state.replaceSlot,
+          state.profile,
         );
         state.plan = {
+          profile: state.profile,
           menu: state.snapshot.slice(),
           file,
           title: preview.title,
@@ -504,7 +552,7 @@ async function writeOperation() {
   if (!state.plan || state.busy) return;
   const plan = state.plan;
   const device = state.device;
-  const verifyAfterWrite = plan.kind !== "truncate" && state.verifyAfterWrite;
+  const verifyAfterWrite = plan.kind === "truncate" || state.verifyAfterWrite;
   state.resultKind = plan.kind || "rom";
   state.busy = true;
   state.error = null;
